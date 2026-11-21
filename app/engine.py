@@ -13,6 +13,12 @@
     它的 ins 片段一定全部存在、连续且中间不夹任何片段；
     纯删除勘误的 seam 片段一定恰好存在一个。
 因此撤回时可以直接整体替换。
+
+冲突规则中的“首尾字规则”：一笔插字/改字写入的文字被后续操作切开后，
+只要它的幸存首字与尾字仍在现稿，落在两字之间的后续插字即与该笔冲突
+（哪怕落点两侧紧邻的是别笔的片段）。撤回前还会按当前片段表动态复查
+这层夹缝关系（见 sandwich_blockers），旧数据缺少历史冲突记录时同样
+能正确拦截。
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ def apply_edit(pieces: list[dict], s: int, e: int, text: str, new_src: int):
     tail: list[dict] = []      # 区间之后的片段
     conflicts: set[int] = set()
     seams_at_s: set[int] = set()
+    spans: dict[int, list[int]] = {}  # 勘误号 -> [幸存首字位置, 幸存末字右界)
 
     pos = 0
     for p in pieces:
@@ -64,6 +71,9 @@ def apply_edit(pieces: list[dict], s: int, e: int, text: str, new_src: int):
                 tail.append(p)
             pos = pe
             continue
+        if p["kind"] == "ins":
+            span = spans.setdefault(p["src"], [ps, pe])
+            span[1] = pe
         if pe <= s:
             head.append(p)
         elif ps >= e:
@@ -84,21 +94,18 @@ def apply_edit(pieces: list[dict], s: int, e: int, text: str, new_src: int):
                                      p["a"] + (lo - ps), p["a"] + (hi - ps)))
                 if p["kind"] == "ins":
                     conflicts.add(p["src"])  # 改删了该勘误写入的文字
-            elif p["kind"] == "ins":
-                # s == e 且严格落在该勘误写入文字的内部 -> 在其中插字
-                conflicts.add(p["src"])
+            # s == e 严格落在某笔文字内部的情形，由下方首尾字规则统一判定
         pos = pe
 
     if text and s == e:
         # 纯插入：落点恰好在某条纯删除接缝上 -> 接缝插字，冲突
         conflicts |= seams_at_s
-        # 落点两侧的非零长片段属于同一笔勘误 -> 逻辑上仍在该笔文字内部插字
-        # （该笔的片段此前被其他操作切开过，撤回后才会重新相邻）
-        prev = next((q for q in reversed(head) if q["b"] > q["a"]), None)
-        nxt = next((q for q in tail if q["b"] > q["a"]), None)
-        if (prev and nxt and prev["kind"] == "ins" and nxt["kind"] == "ins"
-                and prev["src"] == nxt["src"]):
-            conflicts.add(prev["src"])
+        # 首尾字规则：落点夹在某笔勘误幸存首字与尾字之间 -> 在其中插字，冲突。
+        # 该笔的文字可能已被后续操作切开，落点两侧紧邻的未必是它的片段，
+        # 故按整段幸存跨度判定，而不是只看左右邻居。
+        for src, (first, last_end) in spans.items():
+            if first < s < last_end:
+                conflicts.add(src)
 
     new_pieces = head
     if text:
@@ -108,6 +115,22 @@ def apply_edit(pieces: list[dict], s: int, e: int, text: str, new_src: int):
         new_pieces.append(piece("seam", new_src, 0, 0))
     new_pieces += tail
     return new_pieces, deleted, conflicts
+
+
+def sandwich_blockers(pieces: list[dict], src: int) -> set[int]:
+    """当前片段表中，夹在第 src 笔勘误幸存首尾片段之间的其它勘误号。
+
+    这些勘误写入的文字或留下的接缝挡在该笔首尾字之间；它们仍生效时，
+    撤回第 src 笔无法精确整体还原，必须列为冲突。已撤回的勘误在片段表中
+    不留任何片段，故查到的必然仍生效。与 apply_edit 的首尾字规则互补：
+    本函数按当前表现场判定，旧数据缺少历史冲突记录时也能拦截。
+    """
+    idxs = [i for i, p in enumerate(pieces)
+            if p["kind"] == "ins" and p["src"] == src]
+    if len(idxs) < 2:
+        return set()
+    return {p["src"] for p in pieces[idxs[0] + 1:idxs[-1]]
+            if p["src"] is not None and p["src"] != src}
 
 
 def revert_edit(pieces: list[dict], deleted: list[dict], src: int, kind: str) -> list[dict]:

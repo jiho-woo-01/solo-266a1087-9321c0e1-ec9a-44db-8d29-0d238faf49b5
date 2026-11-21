@@ -90,6 +90,60 @@ class ApplyEditTest(unittest.TestCase):
         _, _, conflicts = engine.apply_edit(pieces, 3, 3, "W", 3)
         self.assertEqual(conflicts, {1})
 
+    def test_insert_sandwiched_between_foreign_piece_conflicts(self):
+        # 首尾字规则：勘误 1 的文字被勘误 2 切开后，落在 1 的首尾字之间、
+        # 紧贴别笔片段的插字仍与 1 冲突（“北|西|京”中在“西”左侧插“老”）
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 1),   # 北
+                  engine.piece("ins", 2, 0, 1),   # 西
+                  engine.piece("ins", 1, 1, 2)]   # 京
+        _, _, conflicts = engine.apply_edit(pieces, 3, 3, "老", 3)
+        self.assertEqual(conflicts, {1})          # 与 1 冲突，但不触及边界的 2
+
+    def test_insert_outside_first_last_char_no_conflict(self):
+        # 首尾外侧的插字照旧不算“在其中”
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 1),
+                  engine.piece("ins", 2, 0, 1),
+                  engine.piece("ins", 1, 1, 2)]
+        _, _, conflicts = engine.apply_edit(pieces, 2, 2, "q", 3)  # 首字左侧
+        self.assertEqual(conflicts, set())
+        _, _, conflicts = engine.apply_edit(pieces, 5, 5, "q", 3)  # 尾字右侧
+        self.assertEqual(conflicts, set())
+
+    def test_insert_at_seam_within_span_conflicts_both(self):
+        # 落点既在某笔首尾字之间、又恰在接缝上：两者都列为冲突
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 1),
+                  engine.piece("seam", 2, 0, 0),
+                  engine.piece("ins", 1, 1, 2)]
+        _, _, conflicts = engine.apply_edit(pieces, 3, 3, "q", 3)
+        self.assertEqual(conflicts, {1, 2})
+
+
+class SandwichBlockersTest(unittest.TestCase):
+    def test_pieces_between_first_and_last_reported(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 1),
+                  engine.piece("ins", 3, 0, 1),   # 夹在 1 的首尾片段之间
+                  engine.piece("ins", 1, 1, 2)]
+        self.assertEqual(engine.sandwich_blockers(pieces, 1), {3})
+        self.assertEqual(engine.sandwich_blockers(pieces, 3), set())
+
+    def test_seam_between_counts_as_blocker(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 1),
+                  engine.piece("seam", 4, 0, 0),  # 纯删除留下的接缝也算
+                  engine.piece("ins", 1, 1, 2)]
+        self.assertEqual(engine.sandwich_blockers(pieces, 1), {4})
+
+    def test_contiguous_or_absent_pieces_no_blocker(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 2),
+                  engine.piece("ins", 2, 0, 1)]   # 在 1 的尾字右侧，不夹缝
+        self.assertEqual(engine.sandwich_blockers(pieces, 1), set())
+        self.assertEqual(engine.sandwich_blockers(pieces, 9), set())
+
 
 class RevertEditTest(unittest.TestCase):
     def test_revert_insert(self):

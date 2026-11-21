@@ -11,6 +11,8 @@ import json
 import os
 import sqlite3
 
+from . import engine
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,8 +79,30 @@ def init_db() -> None:
         os.makedirs(directory, exist_ok=True)
     conn = connect()
     conn.executescript(SCHEMA)
+    migrate_sandwich_conflicts(conn)
     conn.commit()
     conn.close()
+
+
+def migrate_sandwich_conflicts(conn: sqlite3.Connection) -> None:
+    """旧稿升级回填：按各文档当前片段表，把“夹在某笔幸存首尾字之间”的
+    触及关系补进 correction_conflicts（幂等，可每次启动运行）。
+
+    旧版本漏记了这类冲突；回填后勘误流水对旧稿同样列出这层关系，
+    档案员可按流水先撤掉阻挡笔，再按原规则撤回早期勘误。
+    """
+    doc_ids = [r["id"] for r in conn.execute("SELECT id FROM documents").fetchall()]
+    for doc_id in doc_ids:
+        pieces = load_pieces(conn, doc_id)
+        srcs = sorted({p["src"] for p in pieces if p["kind"] == "ins"})
+        for n in srcs:
+            for m in sorted(engine.sandwich_blockers(pieces, n)):
+                conn.execute(
+                    "INSERT OR IGNORE INTO correction_conflicts"
+                    " (document_id, correction_number, target_number)"
+                    " VALUES (?, ?, ?)",
+                    (doc_id, m, n),
+                )
 
 
 def connect() -> sqlite3.Connection:

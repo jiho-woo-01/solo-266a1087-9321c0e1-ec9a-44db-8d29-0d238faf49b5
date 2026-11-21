@@ -117,9 +117,13 @@ def apply_correction(conn: sqlite3.Connection, doc_id: int,
 def retract_correction(conn: sqlite3.Connection, doc_id: int, number: int) -> dict:
     """按号撤回一笔勘误。
 
-    若仍生效的后续勘误改删了该笔写入的文字、在其中插字，或在该笔纯删除
-    留下的接缝插字/跨缝改删，则抛出 ConflictError（携带冲突勘误号），
-    当前版保持不变；否则只还原这一笔。
+    若仍生效的后续勘误改删了该笔写入的文字、在其中插字（含首尾字规则：
+    夹在该笔幸存首字与尾字之间的插字），或在该笔纯删除留下的接缝插字/
+    跨缝改删，则抛出 ConflictError（携带冲突勘误号），当前版保持不变；
+    否则只还原这一笔。
+
+    冲突来源 = 勘误应用时记录的触及关系 ∪ 按当前片段表现场查出的夹缝
+    勘误；后者让升级前的旧稿（缺少历史记录）同样被正确拦截。
     """
     _get_document(conn, doc_id)
     row = conn.execute(
@@ -131,11 +135,14 @@ def retract_correction(conn: sqlite3.Connection, doc_id: int, number: int) -> di
     if row["status"] == "retracted":
         raise ValidationError(f"勘误 {number} 已撤回")
 
-    conflicts = db.active_conflicts_against(conn, doc_id, number)
+    pieces = db.load_pieces(conn, doc_id)
+    conflicts = sorted(
+        set(db.active_conflicts_against(conn, doc_id, number))
+        | engine.sandwich_blockers(pieces, number)
+    )
     if conflicts:
         raise ConflictError("存在仍生效的冲突后续勘误，保留现版", conflicts)
 
-    pieces = db.load_pieces(conn, doc_id)
     deleted = db.loads_pieces(row["deleted_pieces"])
     new_pieces = engine.revert_edit(pieces, deleted, number, row["kind"])
 

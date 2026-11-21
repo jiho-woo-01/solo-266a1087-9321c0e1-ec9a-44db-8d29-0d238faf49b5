@@ -180,6 +180,104 @@ def test_multiple_conflicts_reported(client):
     assert r.json()["conflicts"] == [2, 3]
 
 
+def test_sandwiched_insert_blocks_retract(client):
+    """用户场景：到站 -> 插“北京” -> 北|京之间插“西” -> “西”左侧插“老”
+    -> 撤回“西” -> 撤回“北京”应 409（曾为 500），按流水先撤“老”再撤“北京”。"""
+    doc = import_doc(client, "到站", entities=[])
+    correct(client, doc, 2, 2, "北京")       # 1: 到站北京
+    correct(client, doc, 3, 3, "西")         # 2: 到站北西京（在 1 的文字中）
+    correct(client, doc, 3, 3, "老")         # 3: 到站北老西京（夹在 1 的首尾字之间）
+    assert version(client, doc)["text"] == "到站北老西京"
+
+    # 勘误流水列出这层触及关系：2、3 都触及 1，3 不触及边界的 2
+    rows = client.get(f"/documents/{doc}/corrections").json()
+    assert rows[1]["touches_corrections"] == [1]
+    assert rows[2]["touches_corrections"] == [1]
+
+    # 撤回“西”：无阻挡（“老”贴在它左侧，不算其中）
+    assert retract(client, doc, 2).status_code == 200
+    assert version(client, doc)["text"] == "到站北老京"
+
+    # 撤回“北京”：“老”仍夹在首尾字之间且生效 -> 409，保留正文/版号/各笔状态
+    before = version(client, doc)
+    r = retract(client, doc, 1)
+    assert r.status_code == 409
+    assert r.json()["conflicts"] == [3]
+    after = version(client, doc)
+    assert after["text"] == before["text"] == "到站北老京"
+    assert after["revision"] == before["revision"]
+    rows = client.get(f"/documents/{doc}/corrections").json()
+    assert [row["status"] for row in rows] == ["active", "retracted", "active"]
+
+    # 档案员按流水先撤掉阻挡笔，再按原规则撤回早期勘误
+    assert retract(client, doc, 3).status_code == 200
+    assert retract(client, doc, 1).status_code == 200
+    assert version(client, doc)["text"] == "到站"
+
+
+def test_sandwiched_insert_then_deleted_still_blocks(client):
+    """夹缝插字即使已被改删，只要那笔插字仍生效，仍列为冲突。"""
+    doc = import_doc(client, "到站", entities=[])
+    correct(client, doc, 2, 2, "北京")       # 1
+    correct(client, doc, 3, 3, "老")         # 2: 夹在 1 的首尾字之间
+    correct(client, doc, 3, 4, "新")         # 3: 把“老”改成“新”（触及 2）
+    r = retract(client, doc, 1)
+    assert r.status_code == 409
+    # 2 仍生效（其文字虽被改删）-> 按规则列出；3 的替换文本正夹在首尾字之间，
+    # 同样阻挡，一并列出
+    assert r.json()["conflicts"] == [2, 3]
+    # 先撤 3（还原“老”），再撤 2，最后才能撤 1
+    assert retract(client, doc, 3).status_code == 200
+    assert retract(client, doc, 2).status_code == 200
+    assert retract(client, doc, 1).status_code == 200
+    assert version(client, doc)["text"] == "到站"
+
+
+def test_insert_outside_first_last_char_kept(client):
+    """首尾外侧的插字照旧保留：不阻挡撤回，撤回后仍在。"""
+    doc = import_doc(client, "到站", entities=[])
+    correct(client, doc, 2, 2, "北京")       # 1: 到站北京
+    correct(client, doc, 2, 2, "曾")         # 2: 首字左侧（外侧）
+    correct(client, doc, 5, 5, "。")         # 3: 尾字右侧（外侧）
+    assert version(client, doc)["text"] == "到站曾北京。"
+    assert retract(client, doc, 1).status_code == 200
+    assert version(client, doc)["text"] == "到站曾。"
+
+
+def test_old_draft_upgrade_backfills_touches(client):
+    """旧稿升级：升级前漏记的夹缝触及关系，启动迁移回填后流水可查、撤回拦截。"""
+    doc = import_doc(client, "到站", entities=[])
+    correct(client, doc, 2, 2, "北京")       # 1
+    correct(client, doc, 3, 3, "西")         # 2
+    correct(client, doc, 3, 3, "老")         # 3: 夹缝插字
+    assert retract(client, doc, 2).status_code == 200
+
+    # 模拟升级前的旧库：抹掉 3 -> 1 的触及记录
+    from app import db
+    conn = db.connect()
+    conn.execute(
+        "DELETE FROM correction_conflicts"
+        " WHERE document_id = ? AND correction_number = 3 AND target_number = 1",
+        (doc,),
+    )
+    conn.commit()
+    conn.close()
+    rows = client.get(f"/documents/{doc}/corrections").json()
+    assert rows[2]["touches_corrections"] == []
+
+    # 重启（迁移幂等回填）后：流水重新列出触及关系，撤回按 409 拦截
+    db.init_db()
+    db.init_db()  # 再跑一遍仍然一致
+    rows = client.get(f"/documents/{doc}/corrections").json()
+    assert rows[2]["touches_corrections"] == [1]
+    r = retract(client, doc, 1)
+    assert r.status_code == 409
+    assert r.json()["conflicts"] == [3]
+    assert retract(client, doc, 3).status_code == 200
+    assert retract(client, doc, 1).status_code == 200
+    assert version(client, doc)["text"] == "到站"
+
+
 def test_correction_validation(client):
     doc = import_doc(client, "ABC", entities=[])
     assert client.post(f"/documents/{doc}/corrections",
